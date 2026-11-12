@@ -744,6 +744,7 @@ hm_release_statement (int mapped_id, T_CON_HANDLE ** connection, T_REQ_HANDLE **
 void
 hm_req_handle_free (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle)
 {
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
   con_handle->req_handle_table[req_handle->req_handle_index - 1] = NULL;
   --(con_handle->req_handle_count);
 
@@ -769,6 +770,9 @@ hm_req_handle_free_all (T_CON_HANDLE * con_handle)
       con_handle->req_handle_table[i] = NULL;
       --(con_handle->req_handle_count);
     }
+
+  /* every req handle is gone, so no deferred cursor close is left */
+  con_handle->deferred_cursor_close_count = 0;
 }
 
 void
@@ -789,6 +793,7 @@ hm_req_handle_free_all_unholdable (T_CON_HANDLE * con_handle)
 	  /* do not free holdable req_handles */
 	  continue;
 	}
+      hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
       req_handle_content_free (req_handle, 0);
       FREE_MEM (req_handle);
       con_handle->req_handle_table[i] = NULL;
@@ -815,6 +820,8 @@ hm_req_handle_close_all_resultsets (T_CON_HANDLE * con_handle)
 	  continue;
 	}
 
+      /* the server has closed this result set at the end of the transaction */
+      hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
       req_handle->is_closed = 1;
     }
 }
@@ -840,6 +847,8 @@ hm_req_handle_close_all_unholdable_resultsets (T_CON_HANDLE * con_handle)
 	  continue;
 	}
 
+      /* the server has closed this result set at the end of the transaction */
+      hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
       req_handle->is_closed = 1;
     }
 }
@@ -918,8 +927,12 @@ hm_invalidate_all_req_handle (T_CON_HANDLE * con_handle)
 
       curr_req_handle->valid = 0;
       curr_req_handle->shard_id = CCI_SHARD_ID_INVALID;
+      curr_req_handle->cursor_close_pending = 0;
       ++count;
     }
+
+  /* the server handles are gone with the old CAS, so no deferred cursor close is left */
+  con_handle->deferred_cursor_close_count = 0;
 }
 
 void
@@ -1176,6 +1189,58 @@ hm_broker_support_holdable_result (T_CON_HANDLE * con_handle)
   return (f & BROKER_SUPPORT_HOLDABLE_RESULT) == BROKER_SUPPORT_HOLDABLE_RESULT;
 }
 
+/*
+ * hm_broker_support_batched_cursor_close () - whether the broker closes several cursors in one
+ *   CAS_FC_CURSOR_CLOSE (one srv_h_id per argument). A PROTOCOL_V13 or later CAS (and shard proxy) does;
+ *   an older one reads only the first argument, so the driver must send the close at once instead.
+ */
+bool
+hm_broker_support_batched_cursor_close (T_CON_HANDLE * con_handle)
+{
+  return hm_broker_understand_the_protocol (hm_get_broker_version (con_handle), PROTOCOL_V13);
+}
+
+/*
+ * hm_req_handle_clear_cursor_close_pending () - drop the deferred cursor close of a req handle without sending it,
+ *   because the server has already freed (or is about to replace) the result set it would close.
+ */
+void
+hm_req_handle_clear_cursor_close_pending (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle)
+{
+  if (req_handle == NULL || !req_handle->cursor_close_pending)
+    {
+      return;
+    }
+
+  req_handle->cursor_close_pending = 0;
+  if (con_handle->deferred_cursor_close_count > 0)
+    {
+      con_handle->deferred_cursor_close_count--;
+    }
+}
+
+/*
+ * hm_req_handle_clear_all_cursor_close_pending () - drop every deferred cursor close of the connection without
+ *   sending it (the CAS connection they belong to is gone, or every result set has been freed).
+ */
+void
+hm_req_handle_clear_all_cursor_close_pending (T_CON_HANDLE * con_handle)
+{
+  int i;
+
+  if (con_handle->req_handle_table != NULL)
+    {
+      for (i = 0; i < con_handle->max_req_handle; i++)
+	{
+	  if (con_handle->req_handle_table[i] != NULL)
+	    {
+	      con_handle->req_handle_table[i]->cursor_close_pending = 0;
+	    }
+	}
+    }
+  con_handle->deferred_cursor_close_count = 0;
+}
+
 bool
 hm_broker_reconnect_when_server_down (T_CON_HANDLE * con_handle)
 {
@@ -1355,6 +1420,7 @@ init_con_handle (T_CON_HANDLE * con_handle, char *ip_str, int port, char *db_nam
   con_handle->deferred_max_close_handle_count = DEFERRED_CLOSE_HANDLE_ALLOC_SIZE;
   con_handle->deferred_close_handle_list = (int *) MALLOC (sizeof (int) * con_handle->deferred_max_close_handle_count);
   con_handle->deferred_close_handle_count = 0;
+  con_handle->deferred_cursor_close_count = 0;
 
   con_handle->is_holdable = 1;
   con_handle->no_backslash_escapes = CCI_NO_BACKSLASH_ESCAPES_NOT_SET;
@@ -1538,6 +1604,8 @@ void
 hm_force_close_connection (T_CON_HANDLE * con_handle)
 {
   con_handle->alter_host_id = -1;
+  /* the CAS that owns the pending cursors is disconnected and frees them itself */
+  hm_req_handle_clear_all_cursor_close_pending (con_handle);
   hm_ssl_free (con_handle);
   CLOSE_SOCKET (con_handle->sock_fd);
   con_handle->sock_fd = INVALID_SOCKET;

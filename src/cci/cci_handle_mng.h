@@ -74,6 +74,9 @@
 
 #define ALTER_HOST_MAX_SIZE                     256
 #define DEFERRED_CLOSE_HANDLE_ALLOC_SIZE        256
+/* number of pending holdable cursor closes that triggers one batched (multi srv_h_id) CAS_FC_CURSOR_CLOSE;
+ * same value as the JDBC driver (UConnection.DEFERRED_CURSOR_CLOSE_MAX) */
+#define DEFERRED_CURSOR_CLOSE_MAX               5
 #define MONITORING_INTERVAL		    	60
 
 #define DOES_CONNECTION_HAVE_STMT_POOL(c) \
@@ -178,6 +181,8 @@ typedef struct
   int is_from_current_transaction;
   int shard_id;
   char is_fetch_completed;	/* used only cas4oracle */
+  char cursor_close_pending;	/* the application closed this holdable result set, but CAS_FC_CURSOR_CLOSE for it
+				 * is deferred until the next batched flush (PROTOCOL_V13 or later broker) */
   void *prev;
   void *next;
 } T_REQ_HANDLE;
@@ -285,6 +290,7 @@ typedef struct
   int deferred_max_close_handle_count;
   int *deferred_close_handle_list;
   int deferred_close_handle_count;
+  int deferred_cursor_close_count;	/* number of req handles with cursor_close_pending set */
   void *logger;
   int is_holdable;
   int no_backslash_escapes;
@@ -341,6 +347,9 @@ extern bool hm_broker_understand_the_protocol (T_BROKER_VERSION broker_version, 
 extern bool hm_broker_match_the_protocol (T_BROKER_VERSION broker_version, int require);
 
 extern bool hm_broker_support_holdable_result (T_CON_HANDLE * con_handle);
+extern bool hm_broker_support_batched_cursor_close (T_CON_HANDLE * con_handle);
+extern void hm_req_handle_clear_cursor_close_pending (T_CON_HANDLE * con_handle, T_REQ_HANDLE * req_handle);
+extern void hm_req_handle_clear_all_cursor_close_pending (T_CON_HANDLE * con_handle);
 extern bool hm_broker_reconnect_when_server_down (T_CON_HANDLE * con_handle);
 
 extern void hm_set_con_handle_holdable (T_CON_HANDLE * con_handle, int holdable);

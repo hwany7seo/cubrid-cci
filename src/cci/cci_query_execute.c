@@ -234,6 +234,9 @@ qe_con_close (T_CON_HANDLE * con_handle)
   T_NET_BUF net_buf;
   char func_code = CAS_FC_CON_CLOSE;
 
+  /* the CAS frees every result set of the connection, so pending cursor closes need not be sent */
+  hm_req_handle_clear_all_cursor_close_pending (con_handle);
+
   if (IS_INVALID_SOCKET (con_handle->sock_fd))
     return 0;
 
@@ -404,6 +407,9 @@ qe_prepare (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, const char *sq
   int result_msg_size;
   int result_code;
   int remaining_time = 0;
+
+  /* (re-)preparing gives this handle a new server handle; a deferred cursor close is meaningless for it */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
 
   if (!reuse)
     {
@@ -578,6 +584,10 @@ qe_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, char flag, int
   bool typed_null;
   int shard_id;
   T_BROKER_VERSION broker_ver;
+
+  /* the server replaces the current result set of this handle (ux_execute ends the previous one), so a deferred
+   * cursor close for it must not be sent anymore: it would close the new result set */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
 
   req_handle->is_fetch_completed = 0;
   QUERY_RESULT_FREE (req_handle);
@@ -814,6 +824,10 @@ qe_prepare_and_execute (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, ch
   bool use_server_query_cancel = false;
   int shard_id;
   T_BROKER_VERSION broker_ver;
+
+  /* the server replaces the current result set of this handle (ux_execute ends the previous one), so a deferred
+   * cursor close for it must not be sent anymore: it would close the new result set */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
 
   QUERY_RESULT_FREE (req_handle);
 
@@ -1272,6 +1286,25 @@ qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
       return err_code;
     }
 
+  if (hm_broker_support_batched_cursor_close (con_handle))
+    {
+      /* instead of a CAS_FC_CURSOR_CLOSE round trip per close, mark the handle and close the pending ones together
+       * in one request. If the handle is executed again or closed first, the mark is dropped without sending
+       * (the server frees the result set then by itself). */
+      if (!req_handle->cursor_close_pending)
+	{
+	  req_handle->cursor_close_pending = 1;
+	  con_handle->deferred_cursor_close_count++;
+	}
+
+      if (con_handle->deferred_cursor_close_count >= DEFERRED_CURSOR_CLOSE_MAX)
+	{
+	  err_code = qe_flush_deferred_cursor_close (con_handle);
+	}
+
+      return err_code;
+    }
+
   net_buf_init (&net_buf);
 
   broker_ver = hm_get_broker_version (con_handle);
@@ -1302,6 +1335,85 @@ qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
   return err_code;
 }
 
+/*
+ * qe_flush_deferred_cursor_close () - send the deferred holdable cursor closes of the connection as one
+ *   CAS_FC_CURSOR_CLOSE carrying one srv_h_id per argument (PROTOCOL_V13 or later broker).
+ *
+ *   Only req handles still marked cursor_close_pending are sent: a handle that was executed again, moved to its next
+ *   result or closed has dropped its mark already, so a live result set is never closed by a stale entry. The marks
+ *   are cleared whether the request succeeds or not.
+ */
+int
+qe_flush_deferred_cursor_close (T_CON_HANDLE * con_handle)
+{
+  int err_code = 0;
+  int i;
+  int num_handle = 0;
+  T_NET_BUF net_buf;
+  char func_code = CAS_FC_CURSOR_CLOSE;
+  T_REQ_HANDLE *req_handle;
+
+  if (con_handle->deferred_cursor_close_count <= 0)
+    {
+      con_handle->deferred_cursor_close_count = 0;
+      return 0;
+    }
+
+  if (IS_INVALID_SOCKET (con_handle->sock_fd) || is_connected_to_cubrid (con_handle) == false)
+    {
+      hm_req_handle_clear_all_cursor_close_pending (con_handle);
+      return 0;
+    }
+
+  /* a batch is sent only to a PROTOCOL_V13 or later broker, so CAS_FC_CURSOR_CLOSE_FOR_PROTO_V2 is never needed */
+  net_buf_init (&net_buf);
+
+  for (i = 0; i < con_handle->max_req_handle; i++)
+    {
+      req_handle = con_handle->req_handle_table[i];
+      if (req_handle == NULL || !req_handle->cursor_close_pending)
+	{
+	  continue;
+	}
+
+      req_handle->cursor_close_pending = 0;
+      if (!req_handle->valid || req_handle->server_handle_id <= 0)
+	{
+	  continue;
+	}
+
+      if (num_handle == 0)
+	{
+	  net_buf_cp_str (&net_buf, &func_code, 1);
+	}
+      ADD_ARG_INT (&net_buf, req_handle->server_handle_id);
+      num_handle++;
+    }
+  con_handle->deferred_cursor_close_count = 0;
+
+  if (num_handle == 0)
+    {
+      net_buf_clear (&net_buf);
+      return 0;
+    }
+
+  if (net_buf.err_code < 0)
+    {
+      err_code = net_buf.err_code;
+      net_buf_clear (&net_buf);
+      return err_code;
+    }
+
+  err_code = net_send_msg (con_handle, net_buf.data, net_buf.data_size);
+  net_buf_clear (&net_buf);
+  if (err_code < 0)
+    {
+      return err_code;
+    }
+
+  return net_recv_msg (con_handle, NULL, NULL, NULL);
+}
+
 int
 qe_close_req_handle (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
 {
@@ -1314,6 +1426,9 @@ qe_close_req_handle_internal (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_hand
   int err_code = 0;
   int *new_deferred_close_handle_list = NULL;
   int new_deferred_max_close_handle_count;
+
+  /* closing the server handle frees its result sets too */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
 
   /* same to qe_close_con. when statement pool is on, (cci_end_tran -> cci_close_req_handle) can be appeared. If
    * connection was closed in cci_end_tran (keep_connection=off), failure(using closed socket) returns while sending a
@@ -2774,6 +2889,11 @@ qe_next_result (T_REQ_HANDLE * req_handle, char flag, T_CON_HANDLE * con_handle,
   char *result_msg = NULL;
   int result_msg_size;
 
+  /* CAS_FC_NEXT_RESULT moves the current result of this handle to the next one and frees the previous one itself
+   * (ux_next_result), while CAS_FC_CURSOR_CLOSE always closes the current one. A deferred close left pending across
+   * NEXT_RESULT would close the new, still-live result set at the next flush, so it must be dropped here. */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
+
   net_buf_init (&net_buf);
 
   net_buf_cp_str (&net_buf, &func_code, 1);
@@ -2829,6 +2949,10 @@ qe_execute_array (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, T_CCI_QU
   int shard_id;
   T_BROKER_VERSION broker_ver;
   bool typed_null;
+
+  /* the server replaces the current result set of this handle (ux_execute ends the previous one), so a deferred
+   * cursor close for it must not be sent anymore: it would close the new result set */
+  hm_req_handle_clear_cursor_close_pending (con_handle, req_handle);
 
   net_buf_init (&net_buf);
 

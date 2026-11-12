@@ -4952,6 +4952,8 @@ cas_connect_with_ret (T_CON_HANDLE * con_handle, T_CCI_ERROR * err_buf, int *con
   if ((*connect) != 0)
     {
       con_handle->no_backslash_escapes = CCI_NO_BACKSLASH_ESCAPES_NOT_SET;
+      /* a new CAS connection: deferred cursor closes belong to server handles of the previous one */
+      hm_req_handle_clear_all_cursor_close_pending (con_handle);
     }
 
   return error;

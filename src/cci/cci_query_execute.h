@@ -413,6 +413,7 @@ extern int qe_set_db_parameter (T_CON_HANDLE * con_handle, T_CCI_DB_PARAM param_
 				T_CCI_ERROR * err_buf);
 extern int qe_set_cas_change_mode (T_CON_HANDLE * con_handle, int mode, T_CCI_ERROR * err_buf);
 extern int qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle);
+extern int qe_flush_deferred_cursor_close (T_CON_HANDLE * con_handle);
 extern int qe_close_req_handle (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle);
 extern void qe_close_req_handle_all (T_CON_HANDLE * con_handle);
 extern int qe_cursor (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle, int offset, char origin,
