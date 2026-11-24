@@ -166,6 +166,7 @@ typedef enum
 static int prepare_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle);
 static int out_rs_info_decode (char *buf, int *size, T_REQ_HANDLE * req_handle);
 static int get_cursor_pos (T_REQ_HANDLE * req_handle, int offset, char origin);
+static bool qe_can_defer_cursor_close (T_CON_HANDLE * con_handle);
 static int fetch_info_decode (char *buf, int size, int num_cols, T_TUPLE_VALUE ** tuple_value, T_FETCH_TYPE fetch_type,
 			      T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle);
 static void stream_to_obj (char *buf, T_OBJECT * obj);
@@ -1286,7 +1287,7 @@ qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
       return err_code;
     }
 
-  if (hm_broker_support_batched_cursor_close (con_handle))
+  if (qe_can_defer_cursor_close (con_handle))
     {
       /* instead of a CAS_FC_CURSOR_CLOSE round trip per close, mark the handle and close the pending ones together
        * in one request. If the handle is executed again or closed first, the mark is dropped without sending
@@ -1299,10 +1300,13 @@ qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
 
       if (con_handle->deferred_cursor_close_count >= DEFERRED_CURSOR_CLOSE_MAX)
 	{
-	  err_code = qe_flush_deferred_cursor_close (con_handle);
+	  /* the batch carries the closes of other handles too; its failure must not fail this close (the
+	   * application has closed this result set, and the client side of it is released by the caller).
+	   * The server frees whatever was not closed when the connection ends. */
+	  (void) qe_flush_deferred_cursor_close (con_handle);
 	}
 
-      return err_code;
+      return 0;
     }
 
   net_buf_init (&net_buf);
@@ -1333,6 +1337,33 @@ qe_close_query_result (T_REQ_HANDLE * req_handle, T_CON_HANDLE * con_handle)
   err_code = net_recv_msg (con_handle, NULL, NULL, NULL);
 
   return err_code;
+}
+
+/*
+ * qe_can_defer_cursor_close () - whether the CAS_FC_CURSOR_CLOSE of a holdable result set may be deferred.
+ *
+ *   A holdable result set the CAS still holds keeps the CAS bound to this client: the broker does not hand a
+ *   KEEP_CONNECTION=AUTO CAS to another client, and the shard proxy keeps the context on the CAS (and on its shard)
+ *   while as_info->num_holdable_results > 0. So a close may wait only while the client holds the CAS anyway:
+ *   - shard proxy: only inside a transaction. Outside of it (autocommit, or a close after commit) the close is sent at
+ *     once, otherwise the next query to another shard fails with "Shard id couldn't be changed in a transaction".
+ *   - CAS: always (the pending closes are flushed before END_TRAN, see qe_end_tran ()).
+ */
+static bool
+qe_can_defer_cursor_close (T_CON_HANDLE * con_handle)
+{
+  if (!hm_broker_support_batched_cursor_close (con_handle))
+    {
+      return false;
+    }
+
+  if (IS_CONNECTED_TO_PROXY (con_handle->broker_info[BROKER_INFO_DBMS_TYPE])
+      && con_handle->con_status != CCI_CON_STATUS_IN_TRAN)
+    {
+      return false;
+    }
+
+  return true;
 }
 
 /*

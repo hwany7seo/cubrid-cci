@@ -780,6 +780,17 @@ cci_end_tran_internal (T_CON_HANDLE * con_handle, char type)
 {
   int error = CCI_ER_NO_ERROR;
 
+  /* Send the deferred holdable cursor closes before ending the transaction. They are result sets the application has
+   * already closed, so this does not break holdability (open ones survive commit), and it releases them while this
+   * client still holds the CAS: otherwise they keep the CAS bound after the transaction (KEEP_CONNECTION=AUTO cannot
+   * hand it to another client, a shard proxy keeps the context on that shard), and after a rollback the result sets of
+   * an earlier committed transaction, which the server keeps, would never be closed. A failure here is left to
+   * END_TRAN, which reports a broken connection itself. */
+  if (con_handle->deferred_cursor_close_count > 0)
+    {
+      (void) qe_flush_deferred_cursor_close (con_handle);
+    }
+
   if (IS_IN_TRAN (con_handle))
     {
       error = qe_end_tran (con_handle, type, &(con_handle->err_buf));
