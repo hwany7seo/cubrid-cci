@@ -27,6 +27,7 @@ EXPORTS
 	cci_fetch_size
 	cci_fetch
 	cci_get_data
+	cci_get_data_type
 	cci_schema_info
 	cci_get_cur_oid
 	cci_oid_get
@@ -107,6 +108,12 @@ EXPORTS
 	cci_set_holdability
 	cci_get_holdability
 	cci_get_cas_info
+	
+	cci_stream_send_data
+	cci_stream_end
+	cci_stream_end_result
+	cci_stream_abort
+	cci_stream_send_final
 	
 	cci_log_get
 	cci_log_finalize
