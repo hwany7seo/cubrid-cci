@@ -794,11 +794,22 @@ cci_end_tran_internal (T_CON_HANDLE * con_handle, char type)
    * client still holds the CAS: otherwise they keep the CAS bound after the transaction (KEEP_CONNECTION=AUTO cannot
    * hand it to another client, a shard proxy keeps the context on that shard), and after a rollback the result sets of
    * an earlier committed transaction, which the server keeps, would never be closed. While an upload is open the CAS
-   * refuses CAS_FC_CURSOR_CLOSE, so the closes stay deferred for the next flush. A failure here is left to END_TRAN,
-   * which reports a broken connection itself. */
+   * refuses CAS_FC_CURSOR_CLOSE, so the closes stay deferred for the next flush. Any other failure is left to
+   * END_TRAN, which reports a broken connection itself, unless the failure took the connection out of the
+   * transaction. */
   if (con_handle->deferred_cursor_close_count > 0 && !hm_stream_upload_open (con_handle))
     {
-      (void) qe_flush_deferred_cursor_close (con_handle);
+      bool was_in_tran = IS_IN_TRAN (con_handle);
+      int flush_error = qe_flush_deferred_cursor_close (con_handle);
+
+      if (flush_error < 0 && was_in_tran && !IS_IN_TRAN (con_handle))
+	{
+	  /* The flush lost its reply and took the connection out of the transaction (in auto-commit, the one an
+	   * upload began: hm_stream_lost ()). END_TRAN cannot be sent any more, so report the broken connection
+	   * instead of a commit that never reached the server. */
+	  API_ELOG (con_handle, flush_error);
+	  return flush_error;
+	}
     }
 
   if (IS_IN_TRAN (con_handle))
