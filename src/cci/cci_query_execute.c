@@ -1417,6 +1417,13 @@ qe_flush_deferred_cursor_close (T_CON_HANDLE * con_handle)
       return 0;
     }
 
+  /* An open upload is one statement still running: the CAS refuses CAS_FC_CURSOR_CLOSE until the stream ends.
+   * Keep the marks, so the closes go with the next flush after the stream instead of being lost. */
+  if (hm_stream_upload_open (con_handle))
+    {
+      return 0;
+    }
+
   /* a batch is sent only to a PROTOCOL_V13 or later broker, so CAS_FC_CURSOR_CLOSE_FOR_PROTO_V2 is never needed */
   net_buf_init (&net_buf);
 

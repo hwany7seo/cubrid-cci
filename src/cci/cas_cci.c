@@ -793,9 +793,10 @@ cci_end_tran_internal (T_CON_HANDLE * con_handle, char type)
    * already closed, so this does not break holdability (open ones survive commit), and it releases them while this
    * client still holds the CAS: otherwise they keep the CAS bound after the transaction (KEEP_CONNECTION=AUTO cannot
    * hand it to another client, a shard proxy keeps the context on that shard), and after a rollback the result sets of
-   * an earlier committed transaction, which the server keeps, would never be closed. A failure here is left to
-   * END_TRAN, which reports a broken connection itself. */
-  if (con_handle->deferred_cursor_close_count > 0)
+   * an earlier committed transaction, which the server keeps, would never be closed. While an upload is open the CAS
+   * refuses CAS_FC_CURSOR_CLOSE, so the closes stay deferred for the next flush. A failure here is left to END_TRAN,
+   * which reports a broken connection itself. */
+  if (con_handle->deferred_cursor_close_count > 0 && !hm_stream_upload_open (con_handle))
     {
       (void) qe_flush_deferred_cursor_close (con_handle);
     }
@@ -6837,6 +6838,20 @@ stream_get_connection (int mapped_conn_id, T_CON_HANDLE ** con_handle, T_CCI_ERR
 }
 
 /*
+ * stream_flush_deferred_cursor_close () - After a stream request that may have ended the upload (END, ABORT, FINAL):
+ *   deferred holdable cursor closes that reached the batch size while the upload held them go now, instead of
+ *   waiting for the next close or END_TRAN.
+ */
+static void
+stream_flush_deferred_cursor_close (T_CON_HANDLE * con_handle)
+{
+  if (con_handle->deferred_cursor_close_count >= DEFERRED_CURSOR_CLOSE_MAX && !hm_stream_upload_open (con_handle))
+    {
+      (void) qe_flush_deferred_cursor_close (con_handle);
+    }
+}
+
+/*
  * stream_put_connection () - Give the connection back after a stream call's request
  *   return: error
  *   error(in): the request's error, which goes into the connection's err_buf and from there into err_buf
@@ -6931,6 +6946,7 @@ cci_stream_end_result (int mapped_conn_id, long long *result, T_CCI_ERROR * err_
     }
 
   error = qe_stream_end (con_handle, result, &(con_handle->err_buf));
+  stream_flush_deferred_cursor_close (con_handle);
   return stream_put_connection (con_handle, error, err_buf);
 }
 
@@ -7002,6 +7018,7 @@ cci_stream_abort (int mapped_conn_id, T_CCI_ERROR * err_buf)
     }
 
   error = qe_stream_abort (con_handle, &(con_handle->err_buf));
+  stream_flush_deferred_cursor_close (con_handle);
   return stream_put_connection (con_handle, error, err_buf);
 }
 
@@ -7027,6 +7044,7 @@ cci_stream_send_final (int mapped_conn_id, const char *data, int data_len, long 
     }
 
   error = qe_stream_send_final (con_handle, data, data_len, count, &(con_handle->err_buf));
+  stream_flush_deferred_cursor_close (con_handle);
   return stream_put_connection (con_handle, error, err_buf);
 }
 
