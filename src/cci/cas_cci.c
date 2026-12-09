@@ -3276,6 +3276,7 @@ cci_execute_batch (int mapped_conn_id, int num_query, char **sql_stmt, T_CCI_QUE
 {
   T_CON_HANDLE *con_handle = NULL;
   int error = CCI_ER_NO_ERROR;
+  int i;
 
 #ifdef CCI_DEBUG
   CCI_DEBUG_PRINT (print_debug_msg ("(%d)cci_execute_batch: %d", mapped_conn_id, num_query));
@@ -3286,6 +3287,16 @@ cci_execute_batch (int mapped_conn_id, int num_query, char **sql_stmt, T_CCI_QUE
     {
       set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
       return CCI_ER_INVALID_ARGS;
+    }
+
+  /* qe_execute_batch() calls strlen() on every query, so a NULL query would crash the client */
+  for (i = 0; i < num_query; i++)
+    {
+      if (sql_stmt[i] == NULL)
+	{
+	  set_error_buffer (err_buf, CCI_ER_INVALID_ARGS, NULL);
+	  return CCI_ER_INVALID_ARGS;
+	}
     }
 
   *qr = NULL;
