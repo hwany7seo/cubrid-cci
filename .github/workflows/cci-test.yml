@@ -1,0 +1,480 @@
+#
+#
+#  Copyright 2016 CUBRID Corporation
+# 
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+# 
+#       http://www.apache.org/licenses/LICENSE-2.0
+# 
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+# 
+name: CCI test
+
+# Runs interface/CCI/shell/_20_cci of cubrid-testcases-private with CTP, against a CUBRID built from
+# source and the CCI driver of this commit.
+#
+# The engine is built with its own pinned driver and cached by commit; only the driver is built for
+# every run, and it replaces the one in $CUBRID/cci. cub_server and cub_cas load that library too
+# (dblink), so they also run with the driver of this commit.
+#
+# Which engine commit is used:
+#   manual run            the inputs; an empty commit means the tip of the branch
+#   push                  the commit the previous run of this branch used, so that only the driver is built
+#   Re-run all jobs       a push run takes the tip of develop again
+#
+# The test cases are private and the logs of this repository are public: CTP's output is never
+# printed or uploaded, and the test cases must not go into a cache or an artifact.
+#
+# Secret TC_DEPLOY_KEY: private half of a read-only deploy key of <owner>/cubrid-testcases-private.
+
+on:
+  push:
+    branches: ['ci/**']
+  # The button appears once this file is on the default branch.
+  workflow_dispatch:
+    inputs:
+      engine_branch:
+        description: 'CUBRID/cubrid branch'
+        default: develop
+        required: false
+      engine_commit:
+        description: 'CUBRID/cubrid commit on that branch; empty means its latest'
+        default: ''
+        required: false
+      testcases_branch:
+        description: 'cubrid-testcases-private branch'
+        default: develop
+        required: false
+
+concurrency:
+  group: cci-test-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TC_REPO: ${{ github.repository_owner }}/cubrid-testcases-private
+  # From https://api.github.com/meta
+  GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
+jobs:
+  # Every commit and image is fixed here, before anything is built.
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      engine_branch: ${{ steps.resolve.outputs.engine_branch }}
+      engine_sha: ${{ steps.resolve.outputs.engine_sha }}
+      engine_key: ${{ steps.resolve.outputs.engine_key }}
+      engine_cached: ${{ steps.lookup.outputs.cache-hit }}
+      testtools_sha: ${{ steps.resolve.outputs.testtools_sha }}
+      tc_branch: ${{ steps.testcases.outputs.tc_branch }}
+      tc_sha: ${{ steps.testcases.outputs.tc_sha }}
+      build_image: ${{ steps.resolve.outputs.build_image }}
+      test_image: ${{ steps.resolve.outputs.test_image }}
+    steps:
+      - name: Read the engine commit of the previous run
+        if: github.event_name == 'push' && github.run_attempt == 1
+        uses: actions/cache/restore@v4
+        with:
+          path: engine-pin
+          key: engine-pin|${{ github.ref_name }}|${{ github.run_id }}
+          restore-keys: engine-pin|${{ github.ref_name }}|
+
+      - name: Resolve the engine, CTP and the images
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_BRANCH: ${{ inputs.engine_branch }}
+          IN_COMMIT: ${{ inputs.engine_commit }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          branch=${IN_BRANCH:-develop}
+          commit=$IN_COMMIT
+          if [ -s engine-pin/pin ]; then
+            read -r branch commit < engine-pin/pin
+            echo "keeping the engine of the previous run: $branch $commit"
+          fi
+          git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail "not a branch name: $branch"
+
+          tip=$(git ls-remote https://github.com/CUBRID/cubrid.git "refs/heads/$branch" | cut -f1)
+          [ -n "$tip" ] || fail "CUBRID/cubrid has no branch $branch"
+          sha=$tip
+          if [ -n "$commit" ]; then
+            [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]] || fail "not a commit id: $commit"
+            sha=$(gh api "repos/CUBRID/cubrid/commits/$commit" --jq .sha) \
+              || fail "CUBRID/cubrid has no commit $commit"
+            # GitHub also serves commits of forks under this repository's name.
+            status=$(gh api "repos/CUBRID/cubrid/compare/$tip...$sha" --jq .status) \
+              || fail "could not compare $sha with $branch"
+            case "$status" in
+              identical|behind) ;;
+              *) fail "commit $commit is not on branch $branch of CUBRID/cubrid" ;;
+            esac
+          fi
+
+          testtools=$(git ls-remote https://github.com/CUBRID/cubrid-testtools.git refs/heads/develop | cut -f1)
+          [ -n "$testtools" ] || fail "could not read cubrid-testtools develop"
+
+          # By digest, so that every job runs the same image and a new image means a new engine build.
+          digest() {
+            local token
+            token=$(curl -fsS --retry 3 \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:cubridci/cubridci:pull" | jq -r .token)
+            curl -fsSI --retry 3 -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+              -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' \
+              "https://registry-1.docker.io/v2/cubridci/cubridci/manifests/$1" \
+              | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }'
+          }
+          build=$(digest build_rl8.10)
+          test=$(digest test_rl8.10)
+          [[ "$build" == sha256:* && "$test" == sha256:* ]] || fail "could not read the image digests"
+
+          {
+            echo "engine_branch=$branch"
+            echo "engine_sha=$sha"
+            echo "engine_key=engine-release-${build:7:12}-$sha"
+            echo "testtools_sha=$testtools"
+            echo "build_image=cubridci/cubridci@$build"
+            echo "test_image=cubridci/cubridci@$test"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # Here rather than in the test job: a wrong branch or key should not cost an engine build.
+      - name: Resolve the test cases
+        id: testcases
+        env:
+          IN_BRANCH: ${{ inputs.testcases_branch }}
+          TC_DEPLOY_KEY: ${{ secrets.TC_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          branch=${IN_BRANCH:-develop}
+          git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail "not a branch name: $branch"
+          [ -n "$TC_DEPLOY_KEY" ] || fail "the secret TC_DEPLOY_KEY is not set"
+
+          dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+          (umask 077; printf '%s\n' "$TC_DEPLOY_KEY" > "$dir/key")
+          echo "$GITHUB_HOST_KEY" > "$dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts"
+          sha=$(git ls-remote "git@github.com:$TC_REPO.git" "refs/heads/$branch" | cut -f1) \
+            || fail "could not read $TC_REPO with TC_DEPLOY_KEY"
+          [ -n "$sha" ] || fail "$TC_REPO has no branch $branch"
+          { echo "tc_branch=$branch"; echo "tc_sha=$sha"; } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Look for this engine in the cache
+        id: lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/CUBRID
+          key: ${{ steps.resolve.outputs.engine_key }}
+          lookup-only: true
+
+  # The images run through docker instead of `container:`, so that the cache steps of every job run
+  # on the same host: the cache version depends on the zstd they find.
+  engine:
+    name: engine
+    needs: gate
+    if: needs.gate.outputs.engine_cached != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      IMAGE: ${{ needs.gate.outputs.build_image }}
+      ENGINE_SHA: ${{ needs.gate.outputs.engine_sha }}
+    steps:
+      - name: Pull the build image
+        run: docker pull -q "$IMAGE"
+
+      - name: Build CUBRID
+        run: |
+          set -euo pipefail
+          mkdir -p engine
+          docker run --rm --init -v "$PWD/engine:/home" -e ENGINE_SHA --entrypoint bash "$IMAGE" \
+            -c '/entrypoint.sh checkout "$ENGINE_SHA" && /entrypoint.sh build'
+          sudo chown -R "$(id -u):$(id -g)" engine
+          test -x engine/CUBRID/bin/cubrid || { echo "::error::the build installed no CUBRID"; exit 1; }
+          du -sh engine/CUBRID
+
+      - name: Save the engine
+        uses: actions/cache/save@v4
+        with:
+          path: engine/CUBRID
+          key: ${{ needs.gate.outputs.engine_key }}
+
+  driver:
+    name: driver
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: ${{ needs.gate.outputs.build_image }}
+    steps:
+      # Full history: the serial in the driver version counts commits.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: cubrid-cci
+
+      # CCI_XA as in the engine's build: the engine's libraries need the cci_xa_* functions, and
+      # without them not even cubrid_rel starts.
+      - name: Build the driver
+        run: |
+          set -euo pipefail
+          docker run --rm --init -v "$PWD/cubrid-cci:/src" -w /src \
+            -e CFLAGS=-DCCI_XA -e CXXFLAGS=-DCCI_XA --entrypoint bash "$IMAGE" -c '
+            set -e
+            git config --global --add safe.directory /src
+            ./build.sh build'
+          out=cubrid-cci/build_x86_64_release/output
+          mkdir -p driver/lib driver/include
+          find "$out/lib" -name 'libcascci.so.*' -type f -exec cp {} driver/lib/ \;
+          cp "$out"/include/*.h driver/include/
+          cp cubrid-cci/CCI-VERSION-DIST driver/version
+          [ "$(ls driver/lib | wc -l)" -eq 1 ] || { echo "::error::expected one libcascci.so"; exit 1; }
+          ls -lR driver
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: driver/
+          retention-days: 7
+          if-no-files-found: error
+
+  # Every case creates its own database, so the cases are dealt out to several runners.
+  shard:
+    name: shard ${{ matrix.i }}
+    needs: [gate, engine, driver]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.driver.result == 'success'
+      && (needs.engine.result == 'success' || needs.engine.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        i: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      IMAGE: ${{ needs.gate.outputs.test_image }}
+      TC_SHA: ${{ needs.gate.outputs.tc_sha }}
+      SCENARIO: cubrid-testcases-private/interface/CCI/shell/_20_cci
+      SHARD: ${{ matrix.i }}
+      SHARDS: ${{ strategy.job-total }}
+    steps:
+      - name: Restore the engine
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/CUBRID
+          key: ${{ needs.gate.outputs.engine_key }}
+          fail-on-cache-miss: true
+
+      - name: Note the engine for the next push
+        if: matrix.i == 0
+        env:
+          ENGINE_BRANCH: ${{ needs.gate.outputs.engine_branch }}
+          ENGINE_SHA: ${{ needs.gate.outputs.engine_sha }}
+        run: |
+          mkdir -p engine-pin
+          echo "$ENGINE_BRANCH $ENGINE_SHA" > engine-pin/pin
+      - uses: actions/cache/save@v4
+        if: matrix.i == 0
+        with:
+          path: engine-pin
+          key: engine-pin|${{ github.ref_name }}|${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: driver
+          path: driver
+
+      - name: Pull the test image
+        run: docker pull -q "$IMAGE"
+
+      # The engine's binaries ask for the library by its versioned name. A driver with a new version
+      # stands beside the old one, and only what the cases compile links with the new one.
+      - name: Put the driver into the engine
+        run: |
+          set -euo pipefail
+          mkdir -p home
+          mv engine/CUBRID home/CUBRID
+          so=$(basename driver/lib/*)
+          install -m 755 "driver/lib/$so" "home/CUBRID/cci/lib/$so"
+          ln -sfn "$so" home/CUBRID/cci/lib/libcascci.so
+          ln -sfn "../cci/lib/$so" "home/CUBRID/lib/$so"
+          ln -sfn "$so" home/CUBRID/lib/libcascci.so
+          for h in driver/include/*.h; do
+            h=$(basename "$h")
+            install -m 644 "driver/include/$h" "home/CUBRID/cci/include/$h"
+            ln -sfn "../cci/include/$h" "home/CUBRID/include/$h"
+          done
+          ls -l home/CUBRID/cci/* home/CUBRID/lib/libcascci.so*
+          docker run --rm -v "$PWD/home:/home" --entrypoint bash "$IMAGE" -c '
+            bad=$(ldd -r $CUBRID/bin/cub_server $CUBRID/bin/cub_cas $CUBRID/lib/libcubridsa.so 2>&1 \
+                  | grep -E "undefined symbol|not found")
+            [ -z "$bad" ] || { echo "$bad"; exit 1; }
+            cubrid_rel' || { echo "::error::the engine does not load with this driver"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: CUBRID/cubrid-testtools
+          ref: ${{ needs.gate.outputs.testtools_sha }}
+          persist-credentials: false
+          path: home/cubrid-testtools
+
+      # Not actions/checkout: it prints the subject of the commit.
+      - name: Check out the test cases
+        env:
+          TC_DEPLOY_KEY: ${{ secrets.TC_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+          (umask 077; printf '%s\n' "$TC_DEPLOY_KEY" > "$dir/key")
+          echo "$GITHUB_HOST_KEY" > "$dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts"
+          git init -q home/cubrid-testcases-private
+          cd home/cubrid-testcases-private
+          git remote add origin "git@github.com:$TC_REPO.git"
+          git sparse-checkout set interface/CCI/shell
+          git fetch -q --depth 1 --filter=blob:none origin "$TC_SHA"
+          git checkout -q --detach FETCH_HEAD
+          rm -rf .git
+          test -d interface/CCI/shell/_20_cci
+
+      # CTP runs every */<name>/cases/<name>.sh below the scenario, less what the exclude list names.
+      - name: Take this shard's cases
+        run: |
+          set -euo pipefail
+          (cd home && find "$SCENARIO" -name '*.sh' -type f | awk -F/ '$(NF-2)".sh" == $NF' | LC_ALL=C sort) > all.list
+          awk -v n="$SHARDS" -v i="$SHARD" 'NR % n == i' all.list > mine.list
+          awk -v n="$SHARDS" -v i="$SHARD" 'NR % n != i' all.list > home/exclude.list
+          [ -s mine.list ] || { echo "::error::no case for shard $SHARD"; exit 1; }
+          echo "$(wc -l < mine.list) of $(wc -l < all.list) cases"
+
+      - name: Run the cases
+        timeout-minutes: 95
+        run: |
+          set -euo pipefail
+          # The image makes these in /home, which the mount hides.
+          mkdir -p home/do_not_delete_core home/ERROR_BACKUP
+          rc=0
+          timeout --kill-after=1m 90m \
+            docker run --rm --init --name ctp -v "$PWD/home:/home" \
+            -e TEST_EXCLUDE=/home/exclude.list "$IMAGE" test cci > ctp.log 2>&1 || rc=$?
+          docker rm -f ctp >/dev/null 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" home
+          echo "the test run exited with $rc; its output is not shown because the test cases are private"
+
+      # Only counts and the names of cases that did not pass leave this job.
+      - name: Judge the result
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, re, sys
+          def read(path):
+              path = pathlib.Path(path)
+              return path.read_text("utf-8", "replace") if path.is_file() else ""
+          mine = read("mine.list").split()
+          log = read("home/cubrid-testtools/CTP/result/shell/current_runtime_logs/feedback.log")
+          verdicts = {}
+          for verdict, case in re.findall(r"^\[(OK|NOK|SKIP_BY_MACRO)\][^/\n]*?(\S+\.sh) \d+ ", log, re.M):
+              verdicts[case] = verdict
+          short = lambda case: case.removeprefix(os.environ["SCENARIO"] + "/").rsplit("/cases/", 1)[0]
+          def of(verdict):
+              return [short(c) for c in mine if verdicts.get(c) == verdict]
+          result = {"planned": len(mine), "passed": len(of("OK")), "skipped": len(of("SKIP_BY_MACRO")),
+                    "failed": of("NOK"), "missing": of(None)}
+          pathlib.Path("result.json").write_text(json.dumps(result))
+          print(json.dumps(result, indent=1))
+          sys.exit(0 if mine and not result["failed"] and not result["missing"] else 1)
+          EOF
+
+      # overwrite: "Re-run failed jobs" replaces the result of the attempt before.
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: result-${{ matrix.i }}
+          path: result.json
+          retention-days: 7
+          overwrite: true
+
+  test:
+    name: test
+    needs: [gate, driver, shard]
+    if: ${{ !cancelled() && needs.shard.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SHARDS: 8
+      DRIVER_SHA: ${{ github.sha }}
+      ENGINE: ${{ needs.gate.outputs.engine_branch }} ${{ needs.gate.outputs.engine_sha }}
+      TESTCASES: ${{ needs.gate.outputs.tc_branch }} ${{ needs.gate.outputs.tc_sha }}
+      TESTTOOLS_SHA: ${{ needs.gate.outputs.testtools_sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: driver
+          path: driver
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+
+      - name: Judge the result
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, sys
+          env = os.environ
+          results = {}
+          for i in range(int(env["SHARDS"])):
+              path = pathlib.Path(f"results/result-{i}/result.json")
+              if path.is_file():
+                  results[i] = json.loads(path.read_text())
+          dead = [i for i in range(int(env["SHARDS"])) if i not in results]
+          total = sum(r["planned"] for r in results.values())
+          passed = sum(r["passed"] for r in results.values())
+          skipped = sum(r["skipped"] for r in results.values())
+          failed = sorted(c for r in results.values() for c in r["failed"])
+          missing = sorted(c for r in results.values() for c in r["missing"])
+          ok = passed > 0 and not (dead or failed or missing)
+
+          out = [f"## CCI test: {'PASS' if ok else 'FAIL'}", "",
+                 "| Cases | Passed | Failed | Skipped | Not executed |", "|---:|---:|---:|---:|---:|",
+                 f"| {total} | {passed} | {len(failed)} | {skipped} | {len(missing)} |", ""]
+          if dead:
+              out += [f"No result from shard {', '.join(map(str, dead))}; its cases are not counted.", ""]
+          out += ["| | |", "|---|---|",
+                  f"| driver | {pathlib.Path('driver/version').read_text().strip()} ({env['DRIVER_SHA']}) |",
+                  f"| engine | {env['ENGINE']} |",
+                  f"| test cases | {env['TESTCASES']} |",
+                  f"| CTP | {env['TESTTOOLS_SHA']} |", ""]
+          names = failed + [f"{c} (not executed)" for c in missing]
+          if names:
+              out += ["```", *names, "```"]
+          text = "\n".join(out)
+          print(text)
+          with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text + "\n")
+          if not ok:
+              head = f"{len(failed)} of {total} cases failed, {len(missing)} not executed"
+              if dead:
+                  head += f", {len(dead)} shards without a result"
+              print("::error title=CCI test::" + "%0A".join([head, *names[:100]]))
+          sys.exit(0 if ok else 1)
+          EOF
