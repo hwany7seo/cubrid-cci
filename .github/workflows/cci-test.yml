@@ -28,6 +28,9 @@ name: CCI test
 #   push                  the commit the previous run of this branch used, so that only the driver is built
 #   Re-run all jobs       a push run takes the tip of develop again
 #
+# Which test cases are used: the branch of the input; for a push the branch with the same name as the
+# pushed one, if there is one, else develop.
+#
 # The test cases are private and the logs of this repository are public: CTP's output is never
 # printed here, and neither it nor the test cases may go into a cache or an artifact. The output goes
 # to a branch of the private repository <owner>/cubrid-driver-ci-logs, see keep-logs.sh.
@@ -170,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          branch=${IN_BRANCH:-develop}
+          branch=${IN_BRANCH:-$GITHUB_REF_NAME}
           git check-ref-format --branch "$branch" >/dev/null 2>&1 || fail "not a branch name: $branch"
           [ -n "$TC_DEPLOY_KEY" ] || fail "the secret TC_DEPLOY_KEY is not set"
 
@@ -178,8 +181,12 @@ jobs:
           (umask 077; printf '%s\n' "$TC_DEPLOY_KEY" > "$dir/key")
           echo "$GITHUB_HOST_KEY" > "$dir/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts"
-          sha=$(git ls-remote "git@github.com:$TC_REPO.git" "refs/heads/$branch" | cut -f1) \
-            || fail "could not read $TC_REPO with TC_DEPLOY_KEY"
+          tip() { git ls-remote "git@github.com:$TC_REPO.git" "refs/heads/$1" | cut -f1; }
+          sha=$(tip "$branch") || fail "could not read $TC_REPO with TC_DEPLOY_KEY"
+          if [ -z "$sha" ] && [ -z "$IN_BRANCH" ]; then
+            branch=develop
+            sha=$(tip "$branch") || fail "could not read $TC_REPO with TC_DEPLOY_KEY"
+          fi
           [ -n "$sha" ] || fail "$TC_REPO has no branch $branch"
           { echo "tc_branch=$branch"; echo "tc_sha=$sha"; } | tee -a "$GITHUB_OUTPUT"
 
@@ -309,8 +316,16 @@ jobs:
           name: driver
           path: driver
 
-      - name: Pull the test image
-        run: docker pull -q "$IMAGE"
+      # ant: bug_bts_6804 builds a Java program with it. libnsl2-devel: bug_bts_9269 links with -lnsl.
+      - name: Pull the test image and add what the cases need
+        run: |
+          set -euo pipefail
+          docker pull -q "$IMAGE"
+          docker build -q -t test-image - <<EOF
+          FROM $IMAGE
+          RUN dnf install -y --enablerepo=powertools --setopt=tsflags=nodocs --setopt=install_weak_deps=False \
+                ant libnsl2-devel && dnf clean all && ant -version && java -version && test -e /usr/lib64/libnsl.so
+          EOF
 
       # The engine's binaries ask for the library by its versioned name. A driver with a new version
       # stands beside the old one, and only what the cases compile links with the new one.
@@ -330,7 +345,7 @@ jobs:
             ln -sfn "../cci/include/$h" "home/CUBRID/include/$h"
           done
           ls -l home/CUBRID/cci/* home/CUBRID/lib/libcascci.so*
-          docker run --rm -v "$PWD/home:/home" --entrypoint bash "$IMAGE" -c '
+          docker run --rm -v "$PWD/home:/home" --entrypoint bash test-image -c '
             bad=$(ldd -r $CUBRID/bin/cub_server $CUBRID/bin/cub_cas $CUBRID/lib/libcubridsa.so 2>&1 \
                   | grep -E "undefined symbol|not found")
             [ -z "$bad" ] || { echo "$bad"; exit 1; }
@@ -381,7 +396,7 @@ jobs:
           rc=0
           timeout --kill-after=1m 90m \
             docker run --rm --init --name ctp -v "$PWD/home:/home" \
-            -e TEST_EXCLUDE=/home/exclude.list "$IMAGE" test cci > ctp.log 2>&1 || rc=$?
+            -e TEST_EXCLUDE=/home/exclude.list test-image test cci > ctp.log 2>&1 || rc=$?
           docker rm -f ctp >/dev/null 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" home
           echo "the test run exited with $rc; its output is not shown because the test cases are private"
