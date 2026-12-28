@@ -29,9 +29,11 @@ name: CCI test
 #   Re-run all jobs       a push run takes the tip of develop again
 #
 # The test cases are private and the logs of this repository are public: CTP's output is never
-# printed or uploaded, and the test cases must not go into a cache or an artifact.
+# printed here, and neither it nor the test cases may go into a cache or an artifact. The output goes
+# to a branch of the private repository <owner>/cubrid-driver-ci-logs, see keep-logs.sh.
 #
 # Secret TC_DEPLOY_KEY: private half of a read-only deploy key of <owner>/cubrid-testcases-private.
+# Secret LOG_DEPLOY_KEY: private half of a deploy key of <owner>/cubrid-driver-ci-logs that may write.
 
 on:
   push:
@@ -65,6 +67,7 @@ defaults:
 
 env:
   TC_REPO: ${{ github.repository_owner }}/cubrid-testcases-private
+  LOG_REPO: ${{ github.repository_owner }}/cubrid-driver-ci-logs
   # From https://api.github.com/meta
   GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
@@ -84,6 +87,7 @@ jobs:
       tc_sha: ${{ steps.testcases.outputs.tc_sha }}
       build_image: ${{ steps.resolve.outputs.build_image }}
       test_image: ${{ steps.resolve.outputs.test_image }}
+      date: ${{ steps.resolve.outputs.date }}
     steps:
       - name: Read the engine commit of the previous run
         if: github.event_name == 'push' && github.run_attempt == 1
@@ -154,6 +158,7 @@ jobs:
             echo "testtools_sha=$testtools"
             echo "build_image=cubridci/cubridci@$build"
             echo "test_image=cubridci/cubridci@$test"
+            echo "date=$(date -u +%F)"
           } | tee -a "$GITHUB_OUTPUT"
 
       # Here rather than in the test job: a wrong branch or key should not cost an engine build.
@@ -276,6 +281,7 @@ jobs:
       SCENARIO: cubrid-testcases-private/interface/CCI/shell/_20_cci
       SHARD: ${{ matrix.i }}
       SHARDS: ${{ strategy.job-total }}
+      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Restore the engine
         uses: actions/cache/restore@v4
@@ -380,21 +386,37 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" home
           echo "the test run exited with $rc; its output is not shown because the test cases are private"
 
-      # Only counts and the names of cases that did not pass leave this job.
+      # Only counts and the names of cases that did not pass leave this job for a public place.
       - name: Judge the result
         if: ${{ !cancelled() }}
         run: |
           python3 - <<'EOF'
-          import json, os, pathlib, re, sys
+          import json, os, pathlib, re, shutil, sys
           def read(path):
               path = pathlib.Path(path)
               return path.read_text("utf-8", "replace") if path.is_file() else ""
           mine = read("mine.list").split()
-          log = read("home/cubrid-testtools/CTP/result/shell/current_runtime_logs/feedback.log")
-          verdicts = {}
-          for verdict, case in re.findall(r"^\[(OK|NOK|SKIP_BY_MACRO)\][^/\n]*?(\S+\.sh) \d+ ", log, re.M):
-              verdicts[case] = verdict
+          ctp = pathlib.Path("home/cubrid-testtools/CTP/result/shell/current_runtime_logs")
+          log = read(ctp / "feedback.log")
           short = lambda case: case.removeprefix(os.environ["SCENARIO"] + "/").rsplit("/cases/", 1)[0]
+
+          # For the private repository: the output of each failed case, and everything.
+          kept = pathlib.Path("logs")
+          full = kept / "full" / f"shard-{os.environ['SHARD']}"
+          full.mkdir(parents=True)
+          for path in (pathlib.Path("ctp.log"), ctp / "feedback.log", ctp / "test_local.log"):
+              if path.is_file():
+                  shutil.copy(path, full)
+
+          verdicts = {}
+          head = r"\[(OK|NOK|SKIP_BY_MACRO)\][^/\n]*?(\S+\.sh) \d+ "
+          for part in re.split(rf"^(?={head.replace('(', '(?:')})", log, flags=re.M)[1:]:
+              verdict, case = re.match(head, part).groups()
+              verdicts[case] = verdict
+              if verdict == "NOK" and case in mine:
+                  path = kept / "failed" / f"{short(case)}.log"
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_text(part, "utf-8")
           def of(verdict):
               return [short(c) for c in mine if verdicts.get(c) == verdict]
           result = {"planned": len(mine), "passed": len(of("OK")), "skipped": len(of("SKIP_BY_MACRO")),
@@ -403,6 +425,19 @@ jobs:
           print(json.dumps(result, indent=1))
           sys.exit(0 if mine and not result["failed"] and not result["missing"] else 1)
           EOF
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          path: ci
+
+      - name: Keep the logs in the private repository
+        if: ${{ !cancelled() }}
+        env:
+          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
+        run: ci/.github/scripts/keep-logs.sh logs
 
       # overwrite: "Re-run failed jobs" replaces the result of the attempt before.
       - uses: actions/upload-artifact@v4
@@ -425,6 +460,7 @@ jobs:
       ENGINE: ${{ needs.gate.outputs.engine_branch }} ${{ needs.gate.outputs.engine_sha }}
       TESTCASES: ${{ needs.gate.outputs.tc_branch }} ${{ needs.gate.outputs.tc_sha }}
       TESTTOOLS_SHA: ${{ needs.gate.outputs.testtools_sha }}
+      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -469,6 +505,8 @@ jobs:
               out += ["```", *names, "```"]
           text = "\n".join(out)
           print(text)
+          pathlib.Path("logs").mkdir()
+          pathlib.Path("logs/README.md").write_text(text + "\n", "utf-8")
           with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
           if not ok:
@@ -478,3 +516,16 @@ jobs:
               print("::error title=CCI test::" + "%0A".join([head, *names[:100]]))
           sys.exit(0 if ok else 1)
           EOF
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          path: ci
+
+      - name: Keep the logs in the private repository
+        if: ${{ !cancelled() }}
+        env:
+          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
+        run: ci/.github/scripts/keep-logs.sh logs last
