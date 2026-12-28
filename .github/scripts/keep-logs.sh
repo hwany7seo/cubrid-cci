@@ -46,8 +46,8 @@ export GIT_SSH_COMMAND="ssh -i $tmp/key -o IdentitiesOnly=yes -o UserKnownHostsF
 export GIT_AUTHOR_NAME="driver CI" GIT_AUTHOR_EMAIL=ci@localhost
 export GIT_COMMITTER_NAME="driver CI" GIT_COMMITTER_EMAIL=ci@localhost
 
-# GitHub refuses files over 100 MB.
-find "$src" -type f -size +50M -exec gzip {} +
+# GitHub does not show big files, and refuses those over 100 MB. CTP traces compress to a twentieth.
+find "$src" -type f -size +5M -exec gzip {} +
 du -sh "$src" | cut -f1
 
 kept=
