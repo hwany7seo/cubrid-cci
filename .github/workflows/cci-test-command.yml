@@ -1,0 +1,76 @@
+#
+#
+#  Copyright 2016 CUBRID Corporation
+# 
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+# 
+#       http://www.apache.org/licenses/LICENSE-2.0
+# 
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+# 
+name: CCI test command
+
+# A member comments on a pull request to develop:
+#   /cci-test [engine=<branch>] [commit=<commit>] [tc=<branch>]
+# and cci-test.yml runs again with these settings. engine and commit are of CUBRID/cubrid, tc is of
+# cubrid-testcases-private.
+#
+# A rocket on the comment says it was accepted; cci-test.yml reads the settings from the last one that
+# has it. A confused face says it was not, and the log of this run says why.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: rerun
+    if: >-
+      ${{ github.event.issue.pull_request && github.event.issue.state == 'open'
+      && startsWith(github.event.comment.body, '/cci-test')
+      && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # run again
+      pull-requests: write # the reaction
+    steps:
+      - name: Run the tests again
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.id }}
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          react() { gh api -X POST "repos/$REPO/issues/comments/$COMMENT/reactions" -f content="$1" --silent; }
+          fail() { react confused; echo "::error::$1"; exit 1; }
+
+          [[ "${BODY//$'\r'/}" =~ ^/cci-test([[:space:]]+(engine|commit|tc)=[^[:space:]]+)*[[:space:]]*$ ]] \
+            || fail "usage: /cci-test [engine=<branch>] [commit=<commit>] [tc=<branch>]"
+
+          sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          run=$(TITLE="PR #$PR $sha" gh api --paginate \
+            "repos/$REPO/actions/workflows/cci-test.yml/runs?event=pull_request_target&created=%3E$(date -u -d '35 days ago' +%F)&per_page=100" \
+            --jq '.workflow_runs[] | select(.display_title == env.TITLE) | .id' | sort -n | tail -1)
+          [ -n "$run" ] || fail "no run to repeat for $sha; push a commit, or close and reopen the pull request"
+
+          state() { gh api "repos/$REPO/actions/runs/$run" --jq .status; }
+          if [ "$(state)" != completed ]; then
+            gh api -X POST "repos/$REPO/actions/runs/$run/cancel" --silent || true
+            for _ in $(seq 60); do [ "$(state)" = completed ] && break; sleep 5; done
+            [ "$(state)" = completed ] || fail "the run before did not stop"
+          fi
+          react rocket
+          gh api -X POST "repos/$REPO/actions/runs/$run/rerun" --silent || fail "could not run $run again"
+          echo "https://github.com/$REPO/actions/runs/$run"
