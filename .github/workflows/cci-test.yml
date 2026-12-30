@@ -32,11 +32,11 @@ name: CCI test
 # pushed one, if there is one, else develop.
 #
 # The test cases are private and the logs of this repository are public: CTP's output is never
-# printed here, and neither it nor the test cases may go into a cache or an artifact. The output goes
-# to a branch of the private repository <owner>/cubrid-driver-ci-logs, see keep-logs.sh.
+# printed here, and neither it nor the test cases may go into a cache or an artifact. The exception is
+# the artifact failed-tests-<attempt>, kept for 7 days: for each failed case the verdicts, the lines
+# that differ from the answer and the error messages. Everyone with a GitHub account can download it.
 #
 # Secret TC_DEPLOY_KEY: private half of a read-only deploy key of <owner>/cubrid-testcases-private.
-# Secret LOG_DEPLOY_KEY: private half of a deploy key of <owner>/cubrid-driver-ci-logs that may write.
 
 on:
   push:
@@ -70,7 +70,6 @@ defaults:
 
 env:
   TC_REPO: ${{ github.repository_owner }}/cubrid-testcases-private
-  LOG_REPO: ${{ github.repository_owner }}/cubrid-driver-ci-logs
   # From https://api.github.com/meta
   GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
@@ -90,7 +89,6 @@ jobs:
       tc_sha: ${{ steps.testcases.outputs.tc_sha }}
       build_image: ${{ steps.resolve.outputs.build_image }}
       test_image: ${{ steps.resolve.outputs.test_image }}
-      date: ${{ steps.resolve.outputs.date }}
     steps:
       - name: Read the engine commit of the previous run
         if: github.event_name == 'push' && github.run_attempt == 1
@@ -161,7 +159,6 @@ jobs:
             echo "testtools_sha=$testtools"
             echo "build_image=cubridci/cubridci@$build"
             echo "test_image=cubridci/cubridci@$test"
-            echo "date=$(date -u +%F)"
           } | tee -a "$GITHUB_OUTPUT"
 
       # Here rather than in the test job: a wrong branch or key should not cost an engine build.
@@ -288,7 +285,6 @@ jobs:
       SCENARIO: cubrid-testcases-private/interface/CCI/shell/_20_cci
       SHARD: ${{ matrix.i }}
       SHARDS: ${{ strategy.job-total }}
-      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Restore the engine
         uses: actions/cache/restore@v4
@@ -401,12 +397,12 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" home
           echo "the test run exited with $rc; its output is not shown because the test cases are private"
 
-      # Only counts and the names of cases that did not pass leave this job for a public place.
+      # What leaves this job is public: counts, names of cases that did not pass, and the excerpts.
       - name: Judge the result
         if: ${{ !cancelled() }}
         run: |
           python3 - <<'EOF'
-          import json, os, pathlib, re, shutil, sys
+          import json, os, pathlib, re, sys
           def read(path):
               path = pathlib.Path(path)
               return path.read_text("utf-8", "replace") if path.is_file() else ""
@@ -415,44 +411,47 @@ jobs:
           log = read(ctp / "feedback.log")
           short = lambda case: case.removeprefix(os.environ["SCENARIO"] + "/").rsplit("/cases/", 1)[0]
 
-          # For the private repository: the output of each failed case, and everything.
-          kept = pathlib.Path("logs")
-          full = kept / "full" / f"shard-{os.environ['SHARD']}"
-          full.mkdir(parents=True)
-          for path in (pathlib.Path("ctp.log"), ctp / "feedback.log", ctp / "test_local.log"):
-              if path.is_file():
-                  shutil.copy(path, full)
+          def shorten(lines, most):
+              more = [f"... {len(lines) - most} more lines"] if len(lines) > most else []
+              return [line.expandtabs()[:300] for line in lines[:most]] + more
 
+          # Not the whole comparison: it also prints the lines that are equal, and so the answer. Nor
+          # the console output: it traces the commands of the case.
+          def excerpt(part):
+              top, _, console = part.partition("= CONSOLE OUTPUT =")
+              differs = re.compile(r"(?:^|\s)[|<>](?:\t|$)")
+              kept, comparing = [], False
+              for line in top.splitlines()[1:]:
+                  if re.match(r"diff .* failed$", line):
+                      comparing = True
+                  elif re.match(r"\d\d:\d\d:\d\d----", line):
+                      comparing = False
+                      continue
+                  elif not line.strip("= ") or comparing and not differs.search(line):
+                      continue
+                  kept.append(line)
+              message = re.compile(r"\bERROR ?:|: error:|: command not found|cannot find |Segmentation fault|core dumped")
+              errors = [line for line in console.splitlines()
+                        if message.search(line) and line[:1] not in ("+", ">") and not differs.search(line)]
+              errors = list(dict.fromkeys(errors))
+              return "\n".join(shorten(kept, 20) + (["-- errors", *shorten(errors, 15)] if errors else []))
+
+          excerpts = {}
           verdicts = {}
           head = r"\[(OK|NOK|SKIP_BY_MACRO)\][^/\n]*?(\S+\.sh) \d+ "
           for part in re.split(rf"^(?={head.replace('(', '(?:')})", log, flags=re.M)[1:]:
               verdict, case = re.match(head, part).groups()
               verdicts[case] = verdict
               if verdict == "NOK" and case in mine:
-                  path = kept / "failed" / f"{short(case)}.log"
-                  path.parent.mkdir(parents=True, exist_ok=True)
-                  path.write_text(part, "utf-8")
+                  excerpts[short(case)] = excerpt(part)
           def of(verdict):
               return [short(c) for c in mine if verdicts.get(c) == verdict]
           result = {"planned": len(mine), "passed": len(of("OK")), "skipped": len(of("SKIP_BY_MACRO")),
                     "failed": of("NOK"), "missing": of(None)}
-          pathlib.Path("result.json").write_text(json.dumps(result))
+          pathlib.Path("result.json").write_text(json.dumps({**result, "excerpts": excerpts}))
           print(json.dumps(result, indent=1))
           sys.exit(0 if mine and not result["failed"] and not result["missing"] else 1)
           EOF
-
-      - uses: actions/checkout@v4
-        if: ${{ !cancelled() }}
-        with:
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-          path: ci
-
-      - name: Keep the logs in the private repository
-        if: ${{ !cancelled() }}
-        env:
-          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
-        run: ci/.github/scripts/keep-logs.sh logs
 
       # overwrite: "Re-run failed jobs" replaces the result of the attempt before.
       - uses: actions/upload-artifact@v4
@@ -475,7 +474,6 @@ jobs:
       ENGINE: ${{ needs.gate.outputs.engine_branch }} ${{ needs.gate.outputs.engine_sha }}
       TESTCASES: ${{ needs.gate.outputs.tc_branch }} ${{ needs.gate.outputs.tc_sha }}
       TESTTOOLS_SHA: ${{ needs.gate.outputs.testtools_sha }}
-      LOG_BRANCH: ${{ github.event.repository.name }}/${{ needs.gate.outputs.date }}_${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -520,8 +518,10 @@ jobs:
               out += ["```", *names, "```"]
           text = "\n".join(out)
           print(text)
-          pathlib.Path("logs").mkdir()
-          pathlib.Path("logs/README.md").write_text(text + "\n", "utf-8")
+          excerpts = sorted(e for r in results.values() for e in r["excerpts"].items())
+          if excerpts:
+              pathlib.Path("failed-tests.txt").write_text(
+                  "\n".join([text, *(f"\n##### {name}\n{lines}" for name, lines in excerpts)]) + "\n", "utf-8")
           with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
           if not ok:
@@ -532,15 +532,20 @@ jobs:
           sys.exit(0 if ok else 1)
           EOF
 
-      - uses: actions/checkout@v4
+      - name: Keep the excerpts for a week
+        id: excerpts
         if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
         with:
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-          path: ci
+          name: failed-tests-${{ github.run_attempt }}
+          path: failed-tests.txt
+          retention-days: 7
+          if-no-files-found: ignore
 
-      - name: Keep the logs in the private repository
-        if: ${{ !cancelled() }}
+      - name: Link the excerpts
+        if: ${{ !cancelled() && steps.excerpts.outputs.artifact-url }}
         env:
-          LOG_DEPLOY_KEY: ${{ secrets.LOG_DEPLOY_KEY }}
-        run: ci/.github/scripts/keep-logs.sh logs last
+          URL: ${{ steps.excerpts.outputs.artifact-url }}
+        run: |
+          echo "Excerpts of the failed tests, for 7 days: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Failed tests::$URL"
