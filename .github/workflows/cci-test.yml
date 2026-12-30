@@ -321,6 +321,9 @@ jobs:
           FROM $IMAGE
           RUN dnf install -y --enablerepo=powertools --setopt=tsflags=nodocs --setopt=install_weak_deps=False \
                 ant libnsl2-devel && dnf clean all && ant -version && java -version && test -e /usr/lib64/libnsl.so
+          # A case that hangs fails after 30 minutes and the others go on; the longest takes about 11.
+          # The image allows 2 hours, more than this job has.
+          RUN sed -i 's/SHELL_TIMEOUT=7200/SHELL_TIMEOUT=1800/' /entrypoint.sh && grep -q 'SHELL_TIMEOUT=1800' /entrypoint.sh
           EOF
 
       # The engine's binaries ask for the library by its versioned name. A driver with a new version
@@ -384,14 +387,16 @@ jobs:
           echo "$(wc -l < mine.list) of $(wc -l < all.list) cases"
 
       - name: Run the cases
-        timeout-minutes: 95
+        timeout-minutes: 65
         run: |
           set -euo pipefail
           # The image makes these in /home, which the mount hides.
           mkdir -p home/do_not_delete_core home/ERROR_BACKUP
           rc=0
-          timeout --kill-after=1m 90m \
-            docker run --rm --init --name ctp -v "$PWD/home:/home" \
+          # The runner has 16 GB. Without a limit a case that takes it all takes the runner along, and
+          # nothing is left of the run.
+          timeout --kill-after=1m 60m \
+            docker run --rm --init --name ctp --memory=13g --memory-swap=13g -v "$PWD/home:/home" \
             -e TEST_EXCLUDE=/home/exclude.list test-image test cci > ctp.log 2>&1 || rc=$?
           docker rm -f ctp >/dev/null 2>&1 || true
           sudo chown -R "$(id -u):$(id -g)" home
@@ -444,6 +449,10 @@ jobs:
               verdicts[case] = verdict
               if verdict == "NOK" and case in mine:
                   excerpts[short(case)] = excerpt(part)
+          # CTP names a case here when it starts it.
+          started = re.findall(r"^\[TESTCASE\] (\S+\.sh)", read(ctp / "test_local.log"), re.M)
+          if started and started[-1] in mine and started[-1] not in verdicts:
+              excerpts[short(started[-1])] = "still running when the run was stopped"
           def of(verdict):
               return [short(c) for c in mine if verdicts.get(c) == verdict]
           result = {"planned": len(mine), "passed": len(of("OK")), "skipped": len(of("SKIP_BY_MACRO")),
